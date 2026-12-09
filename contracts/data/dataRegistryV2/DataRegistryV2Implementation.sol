@@ -254,13 +254,24 @@ contract DataRegistryV2Implementation is
         return _addData(msg.sender, scope, dataHash, metadataHash);
     }
 
+    /// @dev Advances the status sequence, so a direct status write cancels
+    ///      every pending `setStatusWithSignature` signature for this data
+    ///      point (Hashlock Q-02). Without this, an older signed intent could
+    ///      land after, and override, the owner's newer direct choice. The
+    ///      sequence also advances on a no-op, which gives the owner a way to
+    ///      cancel pending signatures without changing the status.
     function setStatus(string calldata scope, Status newStatus) external override whenNotPaused {
         if (newStatus == Status.None) revert InvalidStatus();
 
         bytes32 id = _dataPointId(msg.sender, scope);
         DataPoint storage d = _dataPoints[id];
         if (d.currentVersion == 0) revert DataPointNotFound(id);
-        if (d.status == newStatus) return; // silent no-op
+
+        uint256 nextSequence = _statusSequences[id] + 1;
+        _statusSequences[id] = nextSequence;
+        emit StatusSequenceConsumed(id, nextSequence);
+
+        if (d.status == newStatus) return; // no status change
 
         d.status = newStatus;
         d.modifiedAt = uint64(block.timestamp);
@@ -291,7 +302,6 @@ contract DataRegistryV2Implementation is
         );
 
         address signer = ECDSA.recover(digest, signature);
-        if (signer == address(0)) revert InvalidSignature();
 
         // Two accepted authorities, identical to `addPermissionWithSignature`:
         //   1. Owner self-signed — original V2 behavior.
@@ -323,8 +333,9 @@ contract DataRegistryV2Implementation is
     ///      pattern, against `_statusSequences` instead of `currentVersion` so
     ///      data writes and status flips can't invalidate each other's
     ///      pending signatures. The sequence is consumed even on the
-    ///      silent-no-op case (status already equals newStatus) so the
-    ///      signature can never be replayed.
+    ///      no-op case (status already equals newStatus) so the
+    ///      signature can never be replayed; `StatusSequenceConsumed`
+    ///      records every consumption.
     function setStatusWithSignature(
         address ownerAddress,
         string calldata scope,
@@ -347,7 +358,6 @@ contract DataRegistryV2Implementation is
         );
 
         address signer = ECDSA.recover(digest, signature);
-        if (signer == address(0)) revert InvalidSignature();
 
         bool isOwner = signer == ownerAddress;
         bool isDelegate = !isOwner
@@ -362,10 +372,13 @@ contract DataRegistryV2Implementation is
         uint256 nextSequence = _statusSequences[id] + 1;
         if (expectedSequence != nextSequence) revert UnexpectedVersion(nextSequence, expectedSequence);
         _statusSequences[id] = nextSequence;
+        // Always logged, so the consumed sequence is visible even on the
+        // no-op path below (Hashlock Q-03).
+        emit StatusSequenceConsumed(id, nextSequence);
 
         // Status already at target: counter is consumed (anti-replay), but no
-        // state mutation and no event — matches direct setStatus's silent
-        // no-op semantics on the status side.
+        // status mutation and no DataPointStatusChanged — same as direct
+        // setStatus on the status side.
         if (d.status == newStatus) {
             if (isDelegate) emit StatusSignedByDelegate(id, ownerAddress, signer);
             return;
@@ -404,7 +417,6 @@ contract DataRegistryV2Implementation is
             )
         );
         address server = ECDSA.recover(digest, signature);
-        if (server == address(0)) revert InvalidSignature();
         if (!_isTrustedServer(ownerAddress, server)) revert UntrustedServer(ownerAddress, server);
 
         bytes32 id = _dataPointId(ownerAddress, scope);

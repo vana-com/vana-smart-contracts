@@ -59,6 +59,9 @@ interface IDataRegistryV2 {
     error InvalidStatus();
     error UnknownVersion(bytes32 id, uint256 version);
     error UnexpectedVersion(uint256 expected, uint256 actual);
+    /// @dev No longer raised: `ECDSA.recover` reverts with `ECDSAInvalidSignature*`
+    ///      on a malformed signature and never returns address(0). Kept so
+    ///      existing client ABIs still decode it.
     error InvalidSignature();
     error DataPortabilityServersNotSet();
     error UntrustedServer(address owner, address server);
@@ -106,6 +109,14 @@ interface IDataRegistryV2 {
     ///         emitted for direct `setStatus` or owner-self-signed calls.
     event StatusSignedByDelegate(bytes32 indexed id, address indexed ownerAddress, address indexed delegate);
 
+    /// @notice Emitted on every successful status write (`setStatus` or
+    ///         `setStatusWithSignature`), including the no-op case where the
+    ///         status already equals the requested one and
+    ///         `DataPointStatusChanged` is not emitted. `sequence` is the value
+    ///         just consumed; the next signed status write must use
+    ///         `sequence + 1`. Lets indexers track `statusSequence` from logs.
+    event StatusSequenceConsumed(bytes32 indexed id, uint256 sequence);
+
     event DataPortabilityServersUpdated(address indexed previous, address indexed current);
 
     // ====================== Pure helpers ======================
@@ -135,8 +146,10 @@ interface IDataRegistryV2 {
 
     /// @notice Monotonic per-`(owner, scope)` counter that gates
     ///         `setStatusWithSignature` (signer must commit to `currentSequence + 1`).
-    ///         Independent of `currentVersion` so status flips do not require
-    ///         a data write. Starts at 0; first signed flip uses sequence 1.
+    ///         Advanced by every status write, signed or direct `setStatus`,
+    ///         so a direct write cancels pending signatures. Independent of
+    ///         `currentVersion` so status flips do not require a data write.
+    ///         Starts at 0. Read it right before signing; do not cache it.
     function statusSequence(address ownerAddress, string calldata scope)
         external view returns (uint256);
 
@@ -199,6 +212,12 @@ interface IDataRegistryV2 {
         bytes32 metadataHash
     ) external returns (bytes32 id, uint256 version_);
 
+    /// @notice Set the caller's data point status directly.
+    ///         Always advances `statusSequence` and emits
+    ///         `StatusSequenceConsumed`, which cancels any pending
+    ///         `setStatusWithSignature` signature for this data point. When the
+    ///         status is already `newStatus` nothing else changes and
+    ///         `DataPointStatusChanged` is not emitted.
     function setStatus(string calldata scope, Status newStatus) external;
 
     // ====================== Writes (delegated, EIP-712 signed) ======================
@@ -222,11 +241,12 @@ interface IDataRegistryV2 {
     ///             (reusing the `UnexpectedVersion` error keeps the surface
     ///             tight; `expected` is the next sequence, `actual` is what
     ///             the caller supplied)
-    ///           - `InvalidSignature` / `OwnerMismatch` as in `addDataWithSignature`
+    ///           - `ECDSAInvalidSignature*` / `OwnerMismatch` as in `addDataWithSignature`
     ///
-    ///         Same silent-no-op semantic as direct `setStatus` when the
-    ///         status is already the requested value — the sequence is still
-    ///         consumed so the signature cannot be replayed.
+    ///         Same no-op semantic as direct `setStatus` when the status is
+    ///         already the requested value (no `DataPointStatusChanged`), but
+    ///         the sequence is still consumed so the signature cannot be
+    ///         replayed. Every call emits `StatusSequenceConsumed`.
     /// @param  ownerAddress     Data point owner.
     /// @param  scope            Data point scope.
     /// @param  newStatus        Target status (must not be `Status.None`).

@@ -594,6 +594,10 @@ describe("DataRegistryV2", () => {
       await expect(tx)
         .to.emit(registry, "DataPointStatusChanged")
         .withArgs(id, Status.Unavailable);
+      await expect(tx)
+        .to.emit(registry, "StatusSequenceConsumed")
+        .withArgs(id, 1n);
+      (await registry.statusSequence(user1.address, SCOPE)).should.eq(1n);
 
       const info = await registry.dataPoints(user1.address, SCOPE);
       info.status.should.eq(Status.Unavailable);
@@ -601,14 +605,20 @@ describe("DataRegistryV2", () => {
       (info.modifiedAt > info.createdAt).should.eq(true);
     });
 
-    it("should be a silent no-op when the status is unchanged", async function () {
+    it("should change nothing but the sequence when the status is unchanged", async function () {
       // data point is already Active
+      const id = dpId(user1.address, SCOPE);
       const modifiedBefore = (await registry.dataPoints(user1.address, SCOPE))
         .modifiedAt;
       await time.increase(100);
 
       const tx = await registry.connect(user1).setStatus(SCOPE, Status.Active);
       await expect(tx).to.not.emit(registry, "DataPointStatusChanged");
+      // The sequence still advances, so a no-op cancels pending signatures.
+      await expect(tx)
+        .to.emit(registry, "StatusSequenceConsumed")
+        .withArgs(id, 1n);
+      (await registry.statusSequence(user1.address, SCOPE)).should.eq(1n);
 
       const info = await registry.dataPoints(user1.address, SCOPE);
       info.status.should.eq(Status.Active);
@@ -1016,6 +1026,9 @@ describe("DataRegistryV2", () => {
       await expect(tx)
         .to.emit(registry, "DataPointStatusChanged")
         .withArgs(id, Status.Inactive);
+      await expect(tx)
+        .to.emit(registry, "StatusSequenceConsumed")
+        .withArgs(id, 1n);
       await expect(tx).to.not.emit(registry, "StatusSignedByDelegate");
 
       (await registry.dataPoints(user1.address, SCOPE)).status.should.eq(
@@ -1125,9 +1138,11 @@ describe("DataRegistryV2", () => {
         .withArgs(dpId(user1.address, missingScope));
     });
 
-    it("should consume the sequence without emitting on a signed no-op", async function () {
+    it("should consume the sequence and log it on an owner-signed no-op", async function () {
       // Data point is Active; sign a change to Active with the correct next
-      // sequence. Tx succeeds, sequence is consumed, but no status event.
+      // sequence. Tx succeeds and the sequence is consumed; no status event,
+      // but StatusSequenceConsumed records the consumption (Hashlock Q-03).
+      const id = dpId(user1.address, SCOPE);
       const signature = await signSetStatus(
         user1,
         user1.address,
@@ -1146,6 +1161,10 @@ describe("DataRegistryV2", () => {
         );
 
       await expect(tx).to.not.emit(registry, "DataPointStatusChanged");
+      await expect(tx)
+        .to.emit(registry, "StatusSequenceConsumed")
+        .withArgs(id, 1n);
+      await expect(tx).to.not.emit(registry, "StatusSignedByDelegate");
       (await registry.statusSequence(user1.address, SCOPE)).should.eq(1n);
       (await registry.dataPoints(user1.address, SCOPE)).status.should.eq(
         Status.Active,
@@ -1193,6 +1212,9 @@ describe("DataRegistryV2", () => {
         .to.emit(registry, "DataPointStatusChanged")
         .withArgs(id, Status.Unavailable);
       await expect(tx)
+        .to.emit(registry, "StatusSequenceConsumed")
+        .withArgs(id, 1n);
+      await expect(tx)
         .to.emit(registry, "StatusSignedByDelegate")
         .withArgs(id, user1.address, server1.address);
     });
@@ -1224,8 +1246,91 @@ describe("DataRegistryV2", () => {
 
       await expect(tx).to.not.emit(registry, "DataPointStatusChanged");
       await expect(tx)
+        .to.emit(registry, "StatusSequenceConsumed")
+        .withArgs(id, 1n);
+      await expect(tx)
         .to.emit(registry, "StatusSignedByDelegate")
         .withArgs(id, user1.address, server1.address);
+      (await registry.statusSequence(user1.address, SCOPE)).should.eq(1n);
+    });
+
+    it("should log each consumed sequence in order, change or no-op", async function () {
+      // Active -> Inactive (change), Inactive -> Inactive (no-op),
+      // Inactive -> Active (change). StatusSequenceConsumed carries 1, 2, 3
+      // and always matches statusSequence(), so an indexer can track it.
+      const id = dpId(user1.address, SCOPE);
+      const steps = [Status.Inactive, Status.Inactive, Status.Active];
+      for (let i = 0; i < steps.length; i++) {
+        const seq = BigInt(i + 1);
+        const sig = await signSetStatus(user1, user1.address, SCOPE, steps[i], seq);
+        const tx = await registry
+          .connect(relayer)
+          .setStatusWithSignature(user1.address, SCOPE, steps[i], seq, sig);
+        await expect(tx)
+          .to.emit(registry, "StatusSequenceConsumed")
+          .withArgs(id, seq);
+        if (i === 1) {
+          await expect(tx).to.not.emit(registry, "DataPointStatusChanged");
+        } else {
+          await expect(tx)
+            .to.emit(registry, "DataPointStatusChanged")
+            .withArgs(id, steps[i]);
+        }
+        (await registry.statusSequence(user1.address, SCOPE)).should.eq(seq);
+      }
+    });
+
+    it("should not let a pending signature override a newer direct setStatus", async function () {
+      // Hashlock Q-02. Alice signs Inactive at sequence 1 and the relay is
+      // delayed. She then hides the point directly, then shows it again
+      // directly. Her old signature must not be able to hide it once more.
+      const id = dpId(user1.address, SCOPE);
+      const stale = await signSetStatus(user1, user1.address, SCOPE, Status.Inactive, 1n);
+
+      await registry.connect(user1).setStatus(SCOPE, Status.Inactive);
+      await registry.connect(user1).setStatus(SCOPE, Status.Active);
+      (await registry.statusSequence(user1.address, SCOPE)).should.eq(2n);
+
+      await expect(
+        registry
+          .connect(relayer)
+          .setStatusWithSignature(user1.address, SCOPE, Status.Inactive, 1n, stale),
+      )
+        .to.be.revertedWithCustomError(registry, "UnexpectedVersion")
+        .withArgs(3n, 1n);
+      (await registry.dataPoints(user1.address, SCOPE)).status.should.eq(Status.Active);
+
+      // A fresh signature over the current sequence still works.
+      const fresh = await signSetStatus(user1, user1.address, SCOPE, Status.Inactive, 3n);
+      await expect(
+        registry
+          .connect(relayer)
+          .setStatusWithSignature(user1.address, SCOPE, Status.Inactive, 3n, fresh),
+      )
+        .to.emit(registry, "DataPointStatusChanged")
+        .withArgs(id, Status.Inactive);
+    });
+
+    it("should let a direct no-op setStatus cancel a pending signature", async function () {
+      const pending = await signSetStatus(user1, user1.address, SCOPE, Status.Inactive, 1n);
+      // Already Active: status unchanged, but the sequence moves to 1.
+      await registry.connect(user1).setStatus(SCOPE, Status.Active);
+
+      await expect(
+        registry
+          .connect(relayer)
+          .setStatusWithSignature(user1.address, SCOPE, Status.Inactive, 1n, pending),
+      )
+        .to.be.revertedWithCustomError(registry, "UnexpectedVersion")
+        .withArgs(2n, 1n);
+    });
+
+    it("should not advance the status sequence on a data write", async function () {
+      // Status and data sequences stay independent: a new version (which may
+      // auto-revive the status) leaves pending status signatures valid.
+      await registry.connect(user1).setStatus(SCOPE, Status.Inactive); // seq 1
+      await registry.connect(user1).addData(SCOPE, DATA_HASH, META_HASH); // auto-revive
+      (await registry.dataPoints(user1.address, SCOPE)).status.should.eq(Status.Active);
       (await registry.statusSequence(user1.address, SCOPE)).should.eq(1n);
     });
 
