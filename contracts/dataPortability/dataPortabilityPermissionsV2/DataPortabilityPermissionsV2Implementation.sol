@@ -138,7 +138,7 @@ contract DataPortabilityPermissionsV2Implementation is
     {
         if (input.grantorAddress != msg.sender) revert GrantorMismatch(input.grantorAddress, msg.sender);
         bytes32 id = _addPermission(input);
-        _grantorWrote(id, input.expiresAt, input.grantVersion, true);
+        _grantorWrote(id, input.expiresAt, input.grantVersion);
         return id;
     }
 
@@ -191,7 +191,7 @@ contract DataPortabilityPermissionsV2Implementation is
         if (isDelegate) {
             emit PermissionSignedByDelegate(id, input.grantorAddress, signer);
         } else {
-            _grantorWrote(id, input.expiresAt, input.grantVersion, false);
+            _grantorWrote(id, input.expiresAt, input.grantVersion);
         }
         return id;
     }
@@ -286,19 +286,19 @@ contract DataPortabilityPermissionsV2Implementation is
         }
     }
 
-    /// @dev After a grantor-authorized registration.
-    ///      - An active grant lifts the lock.
-    ///      - An already-expired grant never lifts it. Sent directly by the
-    ///        grantor it is a revocation in the legacy form (an upsert with a
-    ///        past expiry), so it sets the lock. Relayed from a signature it
-    ///        may just be a time-limited grant that landed late, so it leaves
-    ///        the lock as it was.
+    /// @dev After a grantor-authorized registration (direct or relayed).
+    ///      An active grant lifts the lock. A grant that is already expired
+    ///      when it lands is a revocation in the legacy form (an upsert with
+    ///      a past expiry), so it sets the lock. This fails closed: a
+    ///      time-limited grant relayed after its expiry also locks the slot,
+    ///      and the grantor must sign again to re-grant through a server.
+    ///      Not locking it would let anyone holding an expired grantor
+    ///      signature raise the floor, cancel a pending signed revoke and
+    ///      leave the slot open to the server.
     ///      `expiresAt == block.timestamp` counts as expired: the slot is
     ///      inactive from the next second on.
-    function _grantorWrote(bytes32 id, uint256 expiresAt, uint256 newVersion, bool direct) internal {
-        bool expired = expiresAt != 0 && expiresAt <= block.timestamp;
-        if (!expired) _revokedByGrantor[id] = false;
-        else if (direct) _revokedByGrantor[id] = true;
+    function _grantorWrote(bytes32 id, uint256 expiresAt, uint256 newVersion) internal {
+        _revokedByGrantor[id] = expiresAt != 0 && expiresAt <= block.timestamp;
         _grantorVersion[id] = newVersion;
     }
 

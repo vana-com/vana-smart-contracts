@@ -656,9 +656,10 @@ contract PermissionsV2RevocationTest is PermSigner {
         assertTrue(perms.revokedByGrantor(otherId));
     }
 
-    /// @dev Round-3 P2-2: a time-limited grantor grant relayed after its
-    ///      expiry is not a revocation and sets no lock.
-    function test_lateRelayedExpiredGrantorGrant_setsNoLock() public {
+    /// @dev Known limit, pinned (round-3 P2-2; round-4 chose fail-closed):
+    ///      a time-limited grantor grant relayed after its expiry locks the
+    ///      slot. The server cannot re-grant; a new grantor signature can.
+    function test_limit_lateRelayedExpiredGrantorGrant_locks() public {
         _grantBy(serverPk, 1, 0);
         IDataPortabilityPermissionsV2.AddPermissionInput memory timed =
             _grantInput(5, block.timestamp + 60, "a.read");
@@ -666,9 +667,30 @@ contract PermissionsV2RevocationTest is PermSigner {
         vm.warp(block.timestamp + 61);
         perms.addPermissionWithSignature(timed, sig);
         assertFalse(perms.isActive(id));
-        assertFalse(perms.revokedByGrantor(id), "a late relay is not the owner revoking");
-        _grantBy(serverPk, 6, 0);
+        assertTrue(perms.revokedByGrantor(id));
+        IDataPortabilityPermissionsV2.AddPermissionInput memory again = _grantInput(6, 0, "a.read");
+        bytes memory serverSig = _signGrant(serverPk, domain, again);
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.RevokedByGrantor.selector, id));
+        perms.addPermissionWithSignature(again, serverSig);
+        _grantBy(grantorPk, 6, 0);
         assertTrue(perms.isActive(id));
+        assertFalse(perms.revokedByGrantor(id));
+    }
+
+    /// @dev Round-4 P2-A: an expired grantor signature relayed late cannot
+    ///      cancel a pending signed revoke AND leave the slot open.
+    function test_expiredGrantorSignature_cannotCancelRevokeAndUnlock() public {
+        _grantBy(grantorPk, 1, 0);
+        IDataPortabilityPermissionsV2.AddPermissionInput memory timed =
+            _grantInput(5, block.timestamp + 60, "a.read");
+        bytes memory sig = _signGrant(grantorPk, domain, timed);
+        vm.warp(block.timestamp + 61);
+        perms.addPermissionWithSignature(timed, sig); // relayed by anyone
+        assertTrue(perms.revokedByGrantor(id), "slot stays closed to the server");
+        IDataPortabilityPermissionsV2.AddPermissionInput memory again = _grantInput(6, 0, "a.read");
+        bytes memory serverSig = _signGrant(serverPk, domain, again);
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.RevokedByGrantor.selector, id));
+        perms.addPermissionWithSignature(again, serverSig);
     }
 
     /// @dev Round-3 P3-1: a direct legacy revoke that expires this second locks.
@@ -955,12 +977,9 @@ contract RevocationHandler is PermSigner {
                     maxOwnerGrantVersionLanded = g.input.grantVersion;
                 }
                 ownerKnownVersion = g.input.grantVersion;
-                // a RELAYED owner write that is already expired leaves the
-                // lock as it was (it may be a late time-limited grant); an
-                // active one lifts it
-                if (!(g.input.expiresAt != 0 && g.input.expiresAt <= block.timestamp)) {
-                    ghostOwnerRevoked = false;
-                }
+                // an owner write that is already expired is a legacy-form
+                // revoke: it sets the lock; an active one lifts it
+                ghostOwnerRevoked = g.input.expiresAt != 0 && g.input.expiresAt <= block.timestamp;
             } else if (lockedBefore) {
                 delegateWroteWhileLocked = true;
             }

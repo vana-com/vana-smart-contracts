@@ -63,15 +63,17 @@ import "../../dataPortabilityServersV2/interfaces/IDataPortabilityServersV2.sol"
  *         `revokedByGrantor(id)`: from then on a delegate (personal server)
  *         signature cannot write the slot, even while that server is still
  *         registered. Only a new grantor-authorized write (direct, or
- *         grantor-signed) re-activates it and lifts the lock. Re-issue with
+ *         grantor-signed) of an ACTIVE grant re-activates it and lifts the
+ *         lock. Re-issue with
  *         `grantVersion = stored + 1` (or any value within the step).
- *         A grantor-signed revocation is checked against the grantor's own
- *         last version (`grantorVersion(id)`), so a server writing the slot
- *         cannot make it stale. A trusted personal server may also sign a
+ *         A grantor-signed revocation is checked against the grantor's
+ *         floor (`grantorVersion(id)`), so a server writing the slot after
+ *         the upgrade cannot make it stale. A trusted personal server may also sign a
  *         `GrantRevocation` for an unlocked slot; that revokes it but does
- *         not set the lock. Upserting with a past
- *         `expiresAt` still works too, but only invalidates signed updates
- *         at or below the version it uses, and sets no lock.
+ *         not set the lock. A grantor upsert (direct or relayed) whose
+ *         `expiresAt` has passed when it lands still works too: it sets the
+ *         lock, but only invalidates signed updates at or below the version
+ *         it uses (no step jump).
  *
  * @custom:security-contact security@vana.org
  */
