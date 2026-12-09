@@ -138,7 +138,7 @@ contract DataPortabilityPermissionsV2Implementation is
     {
         if (input.grantorAddress != msg.sender) revert GrantorMismatch(input.grantorAddress, msg.sender);
         bytes32 id = _addPermission(input);
-        _grantorWrote(id, input.expiresAt, input.grantVersion);
+        _grantorWrote(id, input.expiresAt, input.grantVersion, true);
         return id;
     }
 
@@ -191,7 +191,7 @@ contract DataPortabilityPermissionsV2Implementation is
         if (isDelegate) {
             emit PermissionSignedByDelegate(id, input.grantorAddress, signer);
         } else {
-            _grantorWrote(id, input.expiresAt, input.grantVersion);
+            _grantorWrote(id, input.expiresAt, input.grantVersion, false);
         }
         return id;
     }
@@ -241,9 +241,11 @@ contract DataPortabilityPermissionsV2Implementation is
         uint256 v = input.grantVersion;
         if (isGrantor) {
             // Replay + liveness. The grantor's revocation is checked against
-            // the grantor's OWN last write (`_grantorVersion`), not the stored
-            // version: a registered server writing the slot (even pre-emptively,
-            // at a high version) cannot make the grantor's signature stale.
+            // the grantor's floor (`_grantorFloor`), not the stored version: a
+            // registered server writing the slot after the upgrade (even
+            // pre-emptively, at a high version) cannot make the grantor's
+            // signature stale. Versions written before the upgrade count as
+            // the grantor's, so a server write made BEFORE it can.
             // Spent once it lands (the jump moves the floor above it);
             // an older revocation cannot undo a later grantor re-grant.
             // Upper bound keeps a signature from burning the version space.
@@ -284,12 +286,19 @@ contract DataPortabilityPermissionsV2Implementation is
         }
     }
 
-    /// @dev After a grantor-authorized registration. A grant the grantor
-    ///      writes already expired is a revocation in the legacy form (an
-    ///      upsert with a past expiry), so it sets the lock instead of
-    ///      clearing it; an active grant lifts the lock.
-    function _grantorWrote(bytes32 id, uint256 expiresAt, uint256 newVersion) internal {
-        _revokedByGrantor[id] = expiresAt != 0 && expiresAt < block.timestamp;
+    /// @dev After a grantor-authorized registration.
+    ///      - An active grant lifts the lock.
+    ///      - An already-expired grant never lifts it. Sent directly by the
+    ///        grantor it is a revocation in the legacy form (an upsert with a
+    ///        past expiry), so it sets the lock. Relayed from a signature it
+    ///        may just be a time-limited grant that landed late, so it leaves
+    ///        the lock as it was.
+    ///      `expiresAt == block.timestamp` counts as expired: the slot is
+    ///      inactive from the next second on.
+    function _grantorWrote(bytes32 id, uint256 expiresAt, uint256 newVersion, bool direct) internal {
+        bool expired = expiresAt != 0 && expiresAt <= block.timestamp;
+        if (!expired) _revokedByGrantor[id] = false;
+        else if (direct) _revokedByGrantor[id] = true;
         _grantorVersion[id] = newVersion;
     }
 

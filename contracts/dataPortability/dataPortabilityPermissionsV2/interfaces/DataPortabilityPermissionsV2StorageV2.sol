@@ -10,11 +10,12 @@ import "./DataPortabilityPermissionsV2StorageV1.sol";
  *         this contract.
  */
 abstract contract DataPortabilityPermissionsV2StorageV2 is DataPortabilityPermissionsV2StorageV1 {
-    /// @dev True after the grantor revoked the slot (direct `revokePermission`
-    ///      or a grantor-signed `revokePermissionWithSignature`). While true,
-    ///      a delegate (personal server) signature cannot write the slot; only
-    ///      a new grantor-authorized write clears it. Defaults to false for
-    ///      every slot written before this upgrade.
+    /// @dev True after the grantor revoked the slot (direct `revokePermission`,
+    ///      a grantor-signed `revokePermissionWithSignature`, or a direct
+    ///      grantor `addPermission` that is already expired). While true, a
+    ///      delegate (personal server) signature cannot write or revoke the
+    ///      slot; only a grantor-authorized write of an active grant clears
+    ///      it. Defaults to false for every slot written before this upgrade.
     mapping(bytes32 id => bool) internal _revokedByGrantor;
 
     /// @dev The grantor's version floor: the slot's grantVersion right after

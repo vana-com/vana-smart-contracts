@@ -656,6 +656,43 @@ contract PermissionsV2RevocationTest is PermSigner {
         assertTrue(perms.revokedByGrantor(otherId));
     }
 
+    /// @dev Round-3 P2-2: a time-limited grantor grant relayed after its
+    ///      expiry is not a revocation and sets no lock.
+    function test_lateRelayedExpiredGrantorGrant_setsNoLock() public {
+        _grantBy(serverPk, 1, 0);
+        IDataPortabilityPermissionsV2.AddPermissionInput memory timed =
+            _grantInput(5, block.timestamp + 60, "a.read");
+        bytes memory sig = _signGrant(grantorPk, domain, timed);
+        vm.warp(block.timestamp + 61);
+        perms.addPermissionWithSignature(timed, sig);
+        assertFalse(perms.isActive(id));
+        assertFalse(perms.revokedByGrantor(id), "a late relay is not the owner revoking");
+        _grantBy(serverPk, 6, 0);
+        assertTrue(perms.isActive(id));
+    }
+
+    /// @dev Round-3 P3-1: a direct legacy revoke that expires this second locks.
+    function test_directLegacyRevoke_expiringNow_locks() public {
+        _grantBy(serverPk, 1, 0);
+        vm.prank(grantor);
+        perms.addPermission(_grantInput(2, block.timestamp, "a.read"));
+        assertTrue(perms.revokedByGrantor(id));
+    }
+
+    /// @dev Round-3 P3-3: on a slot untouched since the upgrade, a server
+    ///      revoke first must not move the grantor's floor to its jumped
+    ///      version (the floor is seeded BEFORE the write).
+    function test_preUpgradeSlot_serverRevokeFirst_grantorRevokeStillLands() public {
+        _grantBy(serverPk, 1, 0);
+        _forgetV3State();
+        _revokeBy(serverPk, 2);
+        assertEq(perms.grantorVersion(id), 1);
+        _grantBy(serverPk, _stored() + 1, 0);
+        _revokeBy(grantorPk, 2); // above the pre-upgrade floor
+        assertFalse(perms.isActive(id));
+        assertTrue(perms.revokedByGrantor(id));
+    }
+
     /// @dev Known limit, pinned (re-review P1-A): an app holding EXTRA
     ///      grantor-signed registrations above the revoke's version can land
     ///      one first and make that signed revoke stale. Each held signature
@@ -918,9 +955,12 @@ contract RevocationHandler is PermSigner {
                     maxOwnerGrantVersionLanded = g.input.grantVersion;
                 }
                 ownerKnownVersion = g.input.grantVersion;
-                // an owner write that is already expired is a legacy-form
-                // revoke: it keeps (or sets) the lock
-                ghostOwnerRevoked = g.input.expiresAt != 0 && g.input.expiresAt < block.timestamp;
+                // a RELAYED owner write that is already expired leaves the
+                // lock as it was (it may be a late time-limited grant); an
+                // active one lifts it
+                if (!(g.input.expiresAt != 0 && g.input.expiresAt <= block.timestamp)) {
+                    ghostOwnerRevoked = false;
+                }
             } else if (lockedBefore) {
                 delegateWroteWhileLocked = true;
             }
