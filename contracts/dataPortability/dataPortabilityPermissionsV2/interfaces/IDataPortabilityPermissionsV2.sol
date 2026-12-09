@@ -52,16 +52,21 @@ import "../../dataPortabilityServersV2/interfaces/IDataPortabilityServersV2.sol"
  *           - `addPermissionWithSignature`: any submitter; the grantor's EIP-712
  *             signature authorizes the action
  *
- *         Revocation: the grantor calls `revokePermission(id)` directly. It
- *         sets a past `expiresAt` and raises `grantVersion` by the full
- *         `MAX_GRANT_VERSION_STEP`, which invalidates every signature that
- *         could still be submitted for the slot. The grantor can re-issue
- *         afterwards with `grantVersion = stored + 1` (or any value within
- *         the step). Upserting with a past `expiresAt` still works too, but
- *         only invalidates signed updates at or below the version it uses.
- *         If a personal server is compromised, deregister it in
- *         DataPortabilityServersV2 first, then revoke: while it is still
- *         registered it can write a fresh grant on top of the revocation.
+ *         Revocation: the grantor calls `revokePermission(id)` directly, or
+ *         signs a `GrantRevocation` that anyone submits through
+ *         `revokePermissionWithSignature`. Both set a past `expiresAt` and
+ *         raise `grantVersion` by the full `MAX_GRANT_VERSION_STEP`, which
+ *         invalidates every registration signature that could still be
+ *         submitted for the slot. A grantor revocation also sets
+ *         `revokedByGrantor(id)`: from then on a delegate (personal server)
+ *         signature cannot write the slot, even while that server is still
+ *         registered. Only a new grantor-authorized write (direct, or
+ *         grantor-signed) re-activates it and lifts the lock. Re-issue with
+ *         `grantVersion = stored + 1` (or any value within the step).
+ *         A trusted personal server may also sign a `GrantRevocation`; that
+ *         revokes the slot but does not set the lock. Upserting with a past
+ *         `expiresAt` still works too, but only invalidates signed updates
+ *         at or below the version it uses, and sets no lock.
  *
  * @custom:security-contact security@vana.org
  */
@@ -86,6 +91,15 @@ interface IDataPortabilityPermissionsV2 {
         string[] scopes;
         uint256 grantVersion;
         uint256 expiresAt;
+    }
+
+    /// @notice Caller-supplied input for `revokePermissionWithSignature`.
+    ///         Field order matches the EIP-712 `GrantRevocation` type — see
+    ///         `GRANT_REVOCATION_TYPEHASH`.
+    struct RevokePermissionInput {
+        address grantorAddress;
+        bytes32 grantId;
+        uint256 grantVersion;
     }
 
     // ====================== Errors ======================
@@ -116,6 +130,9 @@ interface IDataPortabilityPermissionsV2 {
     error GrantorMismatch(address claimed, address actual);
     /// @dev `revokePermission` on an id that was never written.
     error PermissionNotFound(bytes32 id);
+    /// @dev A delegate (personal server) signature tried to write a slot the
+    ///      grantor revoked. Only a grantor-authorized write can re-grant it.
+    error RevokedByGrantor(bytes32 id);
 
     // ====================== Events ======================
 
@@ -170,6 +187,15 @@ interface IDataPortabilityPermissionsV2 {
     ///         Type: GrantRegistration(address grantorAddress,bytes32 granteeId,
     ///         string[] scopes,uint256 grantVersion,uint256 expiresAt)
     function GRANT_REGISTRATION_TYPEHASH() external view returns (bytes32);
+
+    /// @notice The EIP-712 typehash used by `revokePermissionWithSignature`.
+    ///         Type: GrantRevocation(address grantorAddress,bytes32 grantId,
+    ///         uint256 grantVersion)
+    function GRANT_REVOCATION_TYPEHASH() external view returns (bytes32);
+
+    /// @notice True after the grantor revoked `id` and has not re-granted it
+    ///         since. While true, delegate signatures cannot write the slot.
+    function revokedByGrantor(bytes32 id) external view returns (bool);
 
     /// @notice EIP-712 domain separator. Used both as the signing-domain for
     ///         `addPermissionWithSignature` and as the namespace tag baked into
@@ -250,4 +276,22 @@ interface IDataPortabilityPermissionsV2 {
     ///         `previous + MAX_GRANT_VERSION_STEP`, saturating at
     ///         type(uint256).max.
     function revokePermission(bytes32 id) external returns (uint256 newGrantVersion);
+
+    /// @notice Revoke a permission with a `GrantRevocation` EIP-712 signature;
+    ///         anyone may submit it and pay the gas. Works while paused.
+    /// @dev Accepts a signature from the stored grantor, or from a personal
+    ///      server currently trusted by the grantor in
+    ///      `dataPortabilityServers`. A grantor signature sets
+    ///      `revokedByGrantor(id)`; a delegate signature does not, and also
+    ///      emits `PermissionSignedByDelegate`.
+    ///      `grantVersion` is a nonce in the slot's version counter: it must
+    ///      be in (stored, stored + MAX_GRANT_VERSION_STEP]. The stored version
+    ///      becomes `grantVersion + MAX_GRANT_VERSION_STEP` (saturating).
+    ///      Reverts `PermissionNotFound` for a slot never written: a revoke
+    ///      must follow the registration it revokes.
+    /// @return newGrantVersion The stored version after revocation.
+    function revokePermissionWithSignature(
+        RevokePermissionInput calldata input,
+        bytes calldata signature
+    ) external returns (uint256 newGrantVersion);
 }

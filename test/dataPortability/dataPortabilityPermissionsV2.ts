@@ -223,8 +223,8 @@ describe("DataPortabilityPermissionsV2", () => {
       ).should.eq(false);
     });
 
-    it("should return version 2", async () => {
-      (await permissionsContract.version()).should.eq(2);
+    it("should return version 3", async () => {
+      (await permissionsContract.version()).should.eq(3);
     });
 
     it("should leave dataPortabilityServers unset after deploy", async () => {
@@ -1068,12 +1068,14 @@ describe("DataPortabilityPermissionsV2", () => {
       (await permissionsContract.permissions(id)).scopes.should.deep.eq(WIDE);
 
       // Revoke while the server is still registered: the widened message
-      // cannot be replayed.
+      // cannot be replayed. Since v3 the grantor lock refuses any delegate
+      // write first (the version check would refuse this one too).
       await permissionsContract.connect(grantor).revokePermission(id);
       (await permissionsContract.isActive(id)).should.eq(false);
+      (await permissionsContract.revokedByGrantor(id)).should.eq(true);
       await expect(permissionsContract.connect(relayer).addPermissionWithSignature(widened, widenedSig))
-        .to.be.revertedWithCustomError(permissionsContract, "InvalidGrantVersion")
-        .withArgs(2n + STEP, 2);
+        .to.be.revertedWithCustomError(permissionsContract, "RevokedByGrantor")
+        .withArgs(id);
 
       await deregisterServer(grantor, serverSigner.address, serverId);
 
@@ -1349,7 +1351,7 @@ describe("DataPortabilityPermissionsV2", () => {
       implAddress.should.eq(await newImpl.getAddress());
 
       // State preserved across the upgrade.
-      (await permissionsContract.version()).should.eq(2);
+      (await permissionsContract.version()).should.eq(3);
       const stored = await permissionsContract.permissions(id);
       stored.grantorAddress.should.eq(grantor.address);
       stored.scopes.should.deep.eq(input.scopes);
