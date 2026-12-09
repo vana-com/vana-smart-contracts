@@ -677,15 +677,22 @@ contract PermissionsV2RevocationTest is PermSigner {
         assertFalse(perms.revokedByGrantor(id));
     }
 
-    /// @dev Round-4 P2-A: an expired grantor signature relayed late cannot
-    ///      cancel a pending signed revoke AND leave the slot open.
-    function test_expiredGrantorSignature_cannotCancelRevokeAndUnlock() public {
+    /// @dev Round-4 P2-A, pinned: an expired grantor signature relayed late
+    ///      makes a pending signed revoke stale (held-signature class, see
+    ///      test_limit_heldGrantorGrant_frontRunsSignedRevoke), but the slot
+    ///      ends inactive AND locked: the server cannot re-open it.
+    function test_limit_expiredGrantorSignature_cancelsRevokeButLocks() public {
         _grantBy(grantorPk, 1, 0);
         IDataPortabilityPermissionsV2.AddPermissionInput memory timed =
             _grantInput(5, block.timestamp + 60, "a.read");
         bytes memory sig = _signGrant(grantorPk, domain, timed);
         vm.warp(block.timestamp + 61);
-        perms.addPermissionWithSignature(timed, sig); // relayed by anyone
+        IDataPortabilityPermissionsV2.RevokePermissionInput memory rIn = _revokeInput(2);
+        bytes memory revokeSig = _signRevoke(grantorPk, domain, rIn); // the user's revoke, unsent
+        perms.addPermissionWithSignature(timed, sig); // relayed by anyone first
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.InvalidGrantVersion.selector, 5, 2));
+        perms.revokePermissionWithSignature(rIn, revokeSig);
+        assertFalse(perms.isActive(id));
         assertTrue(perms.revokedByGrantor(id), "slot stays closed to the server");
         IDataPortabilityPermissionsV2.AddPermissionInput memory again = _grantInput(6, 0, "a.read");
         bytes memory serverSig = _signGrant(serverPk, domain, again);
