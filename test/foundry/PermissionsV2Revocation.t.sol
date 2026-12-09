@@ -570,12 +570,113 @@ contract PermissionsV2RevocationTest is PermSigner {
     ///      again (the gateway backfill is what closes this).
     function test_limit_preUpgradeRevokedSlotHasNoLock() public {
         _grantBy(serverPk, 1, 0);
-        // v1-era revoke: a grantor upsert with a past expiry, no lock.
+        // v1-era revoke: a grantor upsert with a past expiry, made BEFORE the
+        // upgrade, so no v3 state was written for it.
         vm.prank(grantor);
         perms.addPermission(_grantInput(2, block.timestamp - 1, "a.read"));
+        _forgetV3State();
         assertFalse(perms.revokedByGrantor(id));
         _grantBy(serverPk, 3, 0);
         assertTrue(perms.isActive(id), "known limit until the backfill revokes it again");
+    }
+
+    /// @dev StorageV2 mappings: _revokedByGrantor slot 2, _grantorVersion
+    ///      slot 3, _grantorFloorSet slot 4. Zeroing them makes the slot look
+    ///      as it does right after the v3 upgrade.
+    function _forgetV3State() internal {
+        vm.store(address(perms), keccak256(abi.encode(id, uint256(2))), bytes32(0));
+        vm.store(address(perms), keccak256(abi.encode(id, uint256(3))), bytes32(0));
+        vm.store(address(perms), keccak256(abi.encode(id, uint256(4))), bytes32(0));
+    }
+
+    /// @dev Re-review P1-B: a revocation the gateway stored but never sent
+    ///      (flag off) must not land on a slot the user re-granted later.
+    function test_preUpgradeSlot_staleRevocationCannotKillLaterRegrant() public {
+        _grantBy(grantorPk, 1, 0);
+        IDataPortabilityPermissionsV2.RevokePermissionInput memory stale = _revokeInput(2);
+        bytes memory staleSig = _signRevoke(grantorPk, domain, stale); // stored at the gateway, never sent
+        _grantBy(serverPk, 3, 0); // the pair was re-granted on chain
+        _forgetV3State(); // all of this happened before the upgrade
+        assertEq(perms.grantorVersion(id), 3, "untouched slot: floor is the stored version");
+
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.InvalidGrantVersion.selector, 3, 2));
+        perms.revokePermissionWithSignature(stale, staleSig);
+        assertTrue(perms.isActive(id));
+
+        _revokeBy(grantorPk, 4); // a fresh revocation lands
+        assertFalse(perms.isActive(id));
+    }
+
+    /// @dev Same slot, but a server writes first after the upgrade (far
+    ///      ahead): the floor freezes at the pre-upgrade version, so the stale
+    ///      signature still fails and a fresh grantor revoke still lands.
+    function test_preUpgradeSlot_firstServerWriteSeedsFloor() public {
+        _grantBy(grantorPk, 1, 0);
+        IDataPortabilityPermissionsV2.RevokePermissionInput memory stale = _revokeInput(2);
+        bytes memory staleSig = _signRevoke(grantorPk, domain, stale);
+        _grantBy(serverPk, 3, 0);
+        _forgetV3State();
+
+        _grantBy(serverPk, 3 + STEP, 0); // first post-upgrade write
+        assertEq(perms.grantorVersion(id), 3);
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.InvalidGrantVersion.selector, 3, 2));
+        perms.revokePermissionWithSignature(stale, staleSig);
+
+        _revokeBy(grantorPk, 4); // liveness: below the server's version, above the floor
+        assertFalse(perms.isActive(id));
+        assertTrue(perms.revokedByGrantor(id));
+    }
+
+    /// @dev Re-review P2-C: a grantor upsert with a past expiry is a revoke
+    ///      in the legacy form; it must set the lock, not clear it.
+    function test_expiredGrantorUpsert_setsLock() public {
+        _grantBy(grantorPk, 1, 0);
+        _revokeBy(grantorPk, 2);
+        uint256 v = _stored() + 1;
+        vm.prank(grantor);
+        perms.addPermission(_grantInput(v, block.timestamp - 1, "a.read"));
+        assertTrue(perms.revokedByGrantor(id), "expired grantor write keeps the lock");
+
+        IDataPortabilityPermissionsV2.AddPermissionInput memory input = _grantInput(v + 1, 0, "a.read");
+        bytes memory sig = _signGrant(serverPk, domain, input);
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.RevokedByGrantor.selector, id));
+        perms.addPermissionWithSignature(input, sig);
+        assertFalse(perms.isActive(id));
+
+        // on an unlocked slot too: the expired grantor write locks it
+        bytes32 otherGrantee = bytes32(uint256(0xC0DE));
+        bytes32 otherId = perms.grantId(grantor, otherGrantee);
+        IDataPortabilityPermissionsV2.AddPermissionInput memory first = _grantInput(1, 0, "a.read");
+        first.granteeId = otherGrantee;
+        perms.addPermissionWithSignature(first, _signGrant(serverPk, domain, first));
+        first.grantVersion = 2;
+        first.expiresAt = block.timestamp - 1;
+        vm.prank(grantor);
+        perms.addPermission(first);
+        assertTrue(perms.revokedByGrantor(otherId));
+    }
+
+    /// @dev Known limit, pinned (re-review P1-A): an app holding EXTRA
+    ///      grantor-signed registrations above the revoke's version can land
+    ///      one first and make that signed revoke stale. Each held signature
+    ///      buys one such race; the grantor's direct revokePermission always
+    ///      works, and the gateway asks for a new signature above the chain.
+    function test_limit_heldGrantorGrant_frontRunsSignedRevoke() public {
+        _grantBy(grantorPk, 1, 0);
+        IDataPortabilityPermissionsV2.AddPermissionInput memory held = _grantInput(1 + STEP, 0, "a.read");
+        bytes memory heldSig = _signGrant(grantorPk, domain, held); // collected at onboarding
+        IDataPortabilityPermissionsV2.RevokePermissionInput memory input = _revokeInput(2);
+        bytes memory sig = _signRevoke(grantorPk, domain, input);
+
+        perms.addPermissionWithSignature(held, heldSig); // front-run
+        vm.expectRevert(abi.encodeWithSelector(IDataPortabilityPermissionsV2.InvalidGrantVersion.selector, 1 + STEP, 2));
+        perms.revokePermissionWithSignature(input, sig);
+
+        _revokeBy(grantorPk, 2 + STEP); // re-signed above the chain: lands
+        assertFalse(perms.isActive(id));
+        vm.prank(grantor);
+        perms.revokePermission(id); // and the direct path always works
+        assertTrue(perms.revokedByGrantor(id));
     }
 
     function test_version() public view {
@@ -817,7 +918,9 @@ contract RevocationHandler is PermSigner {
                     maxOwnerGrantVersionLanded = g.input.grantVersion;
                 }
                 ownerKnownVersion = g.input.grantVersion;
-                ghostOwnerRevoked = false;
+                // an owner write that is already expired is a legacy-form
+                // revoke: it keeps (or sets) the lock
+                ghostOwnerRevoked = g.input.expiresAt != 0 && g.input.expiresAt < block.timestamp;
             } else if (lockedBefore) {
                 delegateWroteWhileLocked = true;
             }
@@ -907,5 +1010,6 @@ contract PermissionsV2RevocationInvariantTest is Test {
         // the run must have exercised both pools, or it proved nothing
         assertGt(g + r, 0);
         assertGt(h.calls(RevocationHandler.signGrant.selector), 0, "no grants signed");
+        assertGt(h.liveRevokes(), 0, "no owner revocation landed in this run");
     }
 }

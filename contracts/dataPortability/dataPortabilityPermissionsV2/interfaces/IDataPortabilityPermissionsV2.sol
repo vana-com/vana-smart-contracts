@@ -135,8 +135,9 @@ interface IDataPortabilityPermissionsV2 {
     error GrantorMismatch(address claimed, address actual);
     /// @dev `revokePermission` on an id that was never written.
     error PermissionNotFound(bytes32 id);
-    /// @dev A delegate (personal server) signature tried to write a slot the
-    ///      grantor revoked. Only a grantor-authorized write can re-grant it.
+    /// @dev A delegate (personal server) signature tried to write (register
+    ///      or revoke) a slot the grantor revoked. Only a grantor-authorized
+    ///      write can re-grant it.
     error RevokedByGrantor(bytes32 id);
 
     // ====================== Events ======================
@@ -163,9 +164,10 @@ interface IDataPortabilityPermissionsV2 {
         address indexed delegate
     );
 
-    /// @notice Emitted by `revokePermission`, after the `PermissionSet` that
-    ///         records the new state (past `expiresAt`, version raised by
-    ///         `MAX_GRANT_VERSION_STEP`). Off-chain systems that track the
+    /// @notice Emitted by `revokePermission` and `revokePermissionWithSignature`,
+    ///         after the `PermissionSet` that records the new state (past
+    ///         `expiresAt`, version raised by `MAX_GRANT_VERSION_STEP` plus an
+    ///         unpredictable offset). Off-chain systems that track the
     ///         slot's version must pick up `grantVersion` from here: the next
     ///         write must be above it.
     event PermissionRevoked(
@@ -198,12 +200,14 @@ interface IDataPortabilityPermissionsV2 {
     ///         uint256 grantVersion)
     function GRANT_REVOCATION_TYPEHASH() external view returns (bytes32);
 
-    /// @notice True after the grantor revoked `id` and has not re-granted it
+    /// @notice True after the grantor revoked `id` (including a grantor write
+    ///         with a past `expiresAt`) and has not written an active grant
     ///         since. While true, delegate signatures cannot write the slot.
     function revokedByGrantor(bytes32 id) external view returns (bool);
 
-    /// @notice The slot's version right after its last grantor-authorized
-    ///         write (0 if none since the upgrade). A grantor-signed
+    /// @notice The grantor's version floor: the slot's version right after
+    ///         its last grantor-authorized write; for a slot untouched since
+    ///         the v3 upgrade, its stored version. A grantor-signed
     ///         revocation must be signed above it.
     function grantorVersion(bytes32 id) external view returns (uint256);
 

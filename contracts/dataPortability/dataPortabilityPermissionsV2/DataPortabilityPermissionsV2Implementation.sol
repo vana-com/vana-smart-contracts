@@ -117,7 +117,7 @@ contract DataPortabilityPermissionsV2Implementation is
     }
 
     function grantorVersion(bytes32 id) external view override returns (uint256) {
-        return _grantorVersion[id];
+        return _grantorFloor(id);
     }
 
     function domainSeparator() public view override returns (bytes32) {
@@ -138,9 +138,7 @@ contract DataPortabilityPermissionsV2Implementation is
     {
         if (input.grantorAddress != msg.sender) revert GrantorMismatch(input.grantorAddress, msg.sender);
         bytes32 id = _addPermission(input);
-        // A grantor-authorized write is the only thing that lifts the lock.
-        _revokedByGrantor[id] = false;
-        _grantorVersion[id] = input.grantVersion;
+        _grantorWrote(id, input.expiresAt, input.grantVersion);
         return id;
     }
 
@@ -193,8 +191,7 @@ contract DataPortabilityPermissionsV2Implementation is
         if (isDelegate) {
             emit PermissionSignedByDelegate(id, input.grantorAddress, signer);
         } else {
-            _revokedByGrantor[id] = false;
-            _grantorVersion[id] = input.grantVersion;
+            _grantorWrote(id, input.expiresAt, input.grantVersion);
         }
         return id;
     }
@@ -247,12 +244,12 @@ contract DataPortabilityPermissionsV2Implementation is
             // the grantor's OWN last write (`_grantorVersion`), not the stored
             // version: a registered server writing the slot (even pre-emptively,
             // at a high version) cannot make the grantor's signature stale.
-            // Spent once it lands (the jump moves `_grantorVersion` above it);
+            // Spent once it lands (the jump moves the floor above it);
             // an older revocation cannot undo a later grantor re-grant.
             // Upper bound keeps a signature from burning the version space.
-            if (v <= _grantorVersion[input.grantId] || (v > current && v - current > MAX_GRANT_VERSION_STEP)) {
-                revert InvalidGrantVersion(_grantorVersion[input.grantId], v);
-            }
+            uint256 floor = _grantorFloor(input.grantId);
+            if (v <= floor) revert InvalidGrantVersion(floor, v);
+            if (v > current && v - current > MAX_GRANT_VERSION_STEP) revert InvalidGrantVersion(current, v);
         } else {
             // A server cannot revoke a grantor-locked slot: its revocation
             // would only move the version and kill the grantor's pending
@@ -272,6 +269,30 @@ contract DataPortabilityPermissionsV2Implementation is
 
     // ====================== Internals ======================
 
+    /// @dev See `_grantorFloorSet`: an untouched pre-upgrade slot's floor is
+    ///      its stored version.
+    function _grantorFloor(bytes32 id) internal view returns (uint256) {
+        return _grantorFloorSet[id] ? _grantorVersion[id] : _permissions[id].grantVersion;
+    }
+
+    /// @dev Before any write: the first write after the upgrade freezes the
+    ///      pre-upgrade history into the floor.
+    function _seedGrantorFloor(bytes32 id, uint256 storedBeforeWrite) internal {
+        if (!_grantorFloorSet[id]) {
+            _grantorFloorSet[id] = true;
+            _grantorVersion[id] = storedBeforeWrite;
+        }
+    }
+
+    /// @dev After a grantor-authorized registration. A grant the grantor
+    ///      writes already expired is a revocation in the legacy form (an
+    ///      upsert with a past expiry), so it sets the lock instead of
+    ///      clearing it; an active grant lifts the lock.
+    function _grantorWrote(bytes32 id, uint256 expiresAt, uint256 newVersion) internal {
+        _revokedByGrantor[id] = expiresAt != 0 && expiresAt < block.timestamp;
+        _grantorVersion[id] = newVersion;
+    }
+
     /// @dev Shared revoke step. `base` is the version to jump from: the
     ///      stored one for a direct revoke; max(stored, signed) for a signed
     ///      revoke.
@@ -288,8 +309,11 @@ contract DataPortabilityPermissionsV2Implementation is
     ///          revoke. With r unknown at signing time, a signature lands
     ///          after the revoke with probability about 2^64 / 2^128.
     ///      r mixes block data the signer of a pre-signed registration
-    ///      cannot know in advance; a relayer that picks the block still
-    ///      faces ~2^64 tries. Readers take the new version from the event
+    ///      cannot know in advance. It is NOT secret at execution time: a
+    ///      relayer that picks the block can compute it, so its strength is
+    ///      the ~2^64 block/base choices such a relayer must try per far
+    ///      signature it holds (fewer with many far signatures), not 2^128.
+    ///      Readers take the new version from the event
     ///      or `permissions(id)`, never compute it. Saturates at
     ///      type(uint256).max (the slot then stays revoked for good); at
     ///      2^128 + 2^64 per grantor revoke that takes ~2^127 revokes.
@@ -310,6 +334,7 @@ contract DataPortabilityPermissionsV2Implementation is
         // and never 0, which would mean perpetual.
         uint256 expiresAt = block.timestamp - 1;
 
+        _seedGrantorFloor(id, p.grantVersion);
         p.grantVersion = newGrantVersion;
         p.expiresAt = expiresAt;
         if (byGrantor) {
@@ -350,6 +375,7 @@ contract DataPortabilityPermissionsV2Implementation is
             revert InvalidGrantVersion(p.grantVersion, input.grantVersion);
         }
 
+        _seedGrantorFloor(id, p.grantVersion);
         p.grantorAddress = input.grantorAddress;
         p.granteeId = input.granteeId;
         p.grantVersion = input.grantVersion;
