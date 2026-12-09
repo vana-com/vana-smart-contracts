@@ -993,6 +993,14 @@ describe("DataPortabilityPermissionsV2", () => {
   // and the grantor-only revokePermission escape hatch.
   // ------------------------------------------------------------------
   describe("revokePermission and grantVersion freeze regressions", () => {
+    // A revoke moves the version by STEP plus an unpredictable offset below
+    // 2^128 (v3), so tests read the new version instead of computing it.
+    const storedVersion = async (grantId: string) => (await permissionsContract.permissions(grantId)).grantVersion;
+    const assertJump = (v: bigint, base: bigint) => {
+      (v >= base + STEP).should.eq(true, `jump below STEP: ${v} from ${base}`);
+      (v < base + STEP + 2n ** 128n).should.eq(true, `offset not below 2^128: ${v} from ${base}`);
+    };
+
     const STEP = 2n ** 64n;
     const MAX_UINT256 = (1n << 256n) - 1n;
     const NARROW = ["read:profile"];
@@ -1041,13 +1049,15 @@ describe("DataPortabilityPermissionsV2", () => {
 
       await expect(permissionsContract.connect(grantor).revokePermission(id))
         .to.emit(permissionsContract, "PermissionRevoked")
-        .withArgs(id, grantor.address, GRANTEE_ID_1, 2n * STEP);
+        .withArgs(id, grantor.address, GRANTEE_ID_1, anyValue);
       (await permissionsContract.isActive(id)).should.eq(false);
+      const afterRevoke = await storedVersion(id);
+      assertJump(afterRevoke, STEP);
 
       const expiry = BigInt(await time.latest()) + 86400n;
       await permissionsContract
         .connect(grantor)
-        .addPermission(makeInput({ scopes: NARROW, grantVersion: 2n * STEP + 1n, expiresAt: expiry }));
+        .addPermission(makeInput({ scopes: NARROW, grantVersion: afterRevoke + 1n, expiresAt: expiry }));
       const stored = await permissionsContract.permissions(id);
       stored.scopes.should.deep.eq(NARROW);
       stored.expiresAt.should.eq(expiry);
@@ -1080,16 +1090,17 @@ describe("DataPortabilityPermissionsV2", () => {
       await deregisterServer(grantor, serverSigner.address, serverId);
 
       // Restore the original narrow grant.
+      const afterRevoke = await storedVersion(id);
       await permissionsContract
         .connect(grantor)
-        .addPermission(makeInput({ scopes: NARROW, grantVersion: 2n + STEP + 1n, expiresAt: expiry }));
+        .addPermission(makeInput({ scopes: NARROW, grantVersion: afterRevoke + 1n, expiresAt: expiry }));
       const stored = await permissionsContract.permissions(id);
       stored.scopes.should.deep.eq(NARROW);
       stored.expiresAt.should.eq(expiry);
       (await permissionsContract.isActive(id)).should.eq(true);
 
       // A deregistered server can no longer write the slot at any version.
-      await expect(signAndSubmit(serverSigner, makeInput({ scopes: WIDE, grantVersion: 3n + STEP })))
+      await expect(signAndSubmit(serverSigner, makeInput({ scopes: WIDE, grantVersion: afterRevoke + 2n })))
         .to.be.revertedWithCustomError(permissionsContract, "GrantorMismatch")
         .withArgs(grantor.address, serverSigner.address);
     });
@@ -1120,16 +1131,17 @@ describe("DataPortabilityPermissionsV2", () => {
       const sig3 = await signGrantRegistration(grantor, queued3);
 
       await permissionsContract.connect(grantor).revokePermission(id);
+      const afterRevoke = await storedVersion(id);
       for (const [input, sig] of [[queued2, sig2], [queued3, sig3]] as const) {
         await expect(permissionsContract.connect(relayer).addPermissionWithSignature(input, sig))
           .to.be.revertedWithCustomError(permissionsContract, "InvalidGrantVersion")
-          .withArgs(1n + STEP, input.grantVersion);
+          .withArgs(afterRevoke, input.grantVersion);
       }
 
-      await permissionsContract.connect(grantor).addPermission(makeInput({ grantVersion: 2n + STEP }));
+      await permissionsContract.connect(grantor).addPermission(makeInput({ grantVersion: afterRevoke + 1n }));
       await expect(permissionsContract.connect(relayer).addPermissionWithSignature(queued3, sig3))
         .to.be.revertedWithCustomError(permissionsContract, "InvalidGrantVersion")
-        .withArgs(2n + STEP, 3);
+        .withArgs(afterRevoke + 1n, 3);
     });
 
     it("documents why the jump is a full step: a +1 upsert revoke leaves a queued v3 replayable", async () => {
@@ -1177,19 +1189,24 @@ describe("DataPortabilityPermissionsV2", () => {
 
     it("emits PermissionSet with the new state, then PermissionRevoked, and returns the new version", async () => {
       await permissionsContract.connect(grantor).addPermission(makeInput({ grantVersion: 7 }));
-      (await permissionsContract.connect(grantor).revokePermission.staticCall(id)).should.eq(7n + STEP);
+      assertJump(await permissionsContract.connect(grantor).revokePermission.staticCall(id), 7n);
 
       const tx = permissionsContract.connect(grantor).revokePermission(id);
       await expect(tx)
         .to.emit(permissionsContract, "PermissionSet")
-        .withArgs(id, grantor.address, GRANTEE_ID_1, makeInput().scopes, 7n + STEP, anyValue);
+        .withArgs(id, grantor.address, GRANTEE_ID_1, makeInput().scopes, anyValue, anyValue);
       await expect(tx)
         .to.emit(permissionsContract, "PermissionRevoked")
-        .withArgs(id, grantor.address, GRANTEE_ID_1, 7n + STEP);
+        .withArgs(id, grantor.address, GRANTEE_ID_1, anyValue);
 
-      const block = await ethers.provider.getBlock((await (await tx).wait())!.blockNumber);
+      const receipt = (await (await tx).wait())!;
+      const block = await ethers.provider.getBlock(receipt.blockNumber);
       const stored = await permissionsContract.permissions(id);
-      stored.grantVersion.should.eq(7n + STEP);
+      assertJump(stored.grantVersion, 7n);
+      const revokedLog = receipt.logs
+        .map((l) => permissionsContract.interface.parseLog(l))
+        .find((l) => l?.name === "PermissionRevoked");
+      revokedLog!.args.grantVersion.should.eq(stored.grantVersion, "event carries the new version");
       stored.expiresAt.should.eq(BigInt(block!.timestamp) - 1n);
       stored.scopes.should.deep.eq(makeInput().scopes);
     });
@@ -1207,9 +1224,11 @@ describe("DataPortabilityPermissionsV2", () => {
     it("can be repeated, and normal supersede plus the step bound still apply after it", async () => {
       await permissionsContract.connect(grantor).addPermission(makeInput({ grantVersion: 1 }));
       await permissionsContract.connect(grantor).revokePermission(id);
+      const v1 = await storedVersion(id);
+      assertJump(v1, 1n);
       await permissionsContract.connect(grantor).revokePermission(id);
-      const v = 1n + 2n * STEP;
-      (await permissionsContract.permissions(id)).grantVersion.should.eq(v);
+      const v = await storedVersion(id);
+      assertJump(v, v1);
 
       await expect(permissionsContract.connect(grantor).addPermission(makeInput({ grantVersion: v + STEP + 1n })))
         .to.be.revertedWithCustomError(permissionsContract, "InvalidGrantVersion")

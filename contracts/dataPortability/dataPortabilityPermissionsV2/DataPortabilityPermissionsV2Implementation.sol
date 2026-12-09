@@ -116,6 +116,10 @@ contract DataPortabilityPermissionsV2Implementation is
         return _revokedByGrantor[id];
     }
 
+    function grantorVersion(bytes32 id) external view override returns (uint256) {
+        return _grantorVersion[id];
+    }
+
     function domainSeparator() public view override returns (bytes32) {
         return _domainSeparatorV4();
     }
@@ -136,6 +140,7 @@ contract DataPortabilityPermissionsV2Implementation is
         bytes32 id = _addPermission(input);
         // A grantor-authorized write is the only thing that lifts the lock.
         _revokedByGrantor[id] = false;
+        _grantorVersion[id] = input.grantVersion;
         return id;
     }
 
@@ -189,6 +194,7 @@ contract DataPortabilityPermissionsV2Implementation is
             emit PermissionSignedByDelegate(id, input.grantorAddress, signer);
         } else {
             _revokedByGrantor[id] = false;
+            _grantorVersion[id] = input.grantVersion;
         }
         return id;
     }
@@ -234,45 +240,71 @@ contract DataPortabilityPermissionsV2Implementation is
             && _isTrustedServer(grantorAddress, signer);
         if (!isGrantor && !isDelegate) revert GrantorMismatch(grantorAddress, signer);
 
-        // Replay: the signed version is a nonce in the same counter as
-        // GrantRegistration, so it must be strictly above the stored version
-        // and within one step of it. Once this revoke lands the stored version
-        // is above `input.grantVersion`, so the signature is spent; a later
-        // re-grant also moves the slot past it.
         uint256 current = p.grantVersion;
-        if (input.grantVersion <= current || input.grantVersion - current > MAX_GRANT_VERSION_STEP) {
-            revert InvalidGrantVersion(current, input.grantVersion);
+        uint256 v = input.grantVersion;
+        if (isGrantor) {
+            // Replay + liveness. The grantor's revocation is checked against
+            // the grantor's OWN last write (`_grantorVersion`), not the stored
+            // version: a registered server writing the slot (even pre-emptively,
+            // at a high version) cannot make the grantor's signature stale.
+            // Spent once it lands (the jump moves `_grantorVersion` above it);
+            // an older revocation cannot undo a later grantor re-grant.
+            // Upper bound keeps a signature from burning the version space.
+            if (v <= _grantorVersion[input.grantId] || (v > current && v - current > MAX_GRANT_VERSION_STEP)) {
+                revert InvalidGrantVersion(_grantorVersion[input.grantId], v);
+            }
+        } else {
+            // A server cannot revoke a grantor-locked slot: its revocation
+            // would only move the version and kill the grantor's pending
+            // re-grant signature.
+            if (_revokedByGrantor[input.grantId]) revert RevokedByGrantor(input.grantId);
+            // Same nonce window as GrantRegistration.
+            if (v <= current || v - current > MAX_GRANT_VERSION_STEP) {
+                revert InvalidGrantVersion(current, v);
+            }
         }
 
-        newGrantVersion = _revoke(input.grantId, p, input.grantVersion, isGrantor);
+        // Jump from whichever is higher: a grantor revocation may be signed
+        // below a version a server wrote later.
+        newGrantVersion = _revoke(input.grantId, p, v > current ? v : current, isGrantor);
         if (isDelegate) emit PermissionSignedByDelegate(input.grantId, grantorAddress, signer);
     }
 
     // ====================== Internals ======================
 
-    /// @dev Shared revoke step. `base` is the version to jump from: the stored
-    ///      one for a direct revoke, the signed one (already checked to be in
-    ///      (stored, stored + STEP]) for a signed revoke.
+    /// @dev Shared revoke step. `base` is the version to jump from: the
+    ///      stored one for a direct revoke; max(stored, signed) for a signed
+    ///      revoke.
     ///
-    ///      Jump by the full step instead of +1. Before the revoke the only
-    ///      versions `_addPermission` can accept are (stored, stored + STEP],
-    ///      and base >= stored, so base + STEP invalidates every registration
-    ///      signature that could land before it: grantor-signed updates
-    ///      queued off-chain and anything a delegate signed. A revoke at +1
-    ///      would leave a queued +2 replayable through the permissionless
-    ///      `addPermissionWithSignature`. Saturates at type(uint256).max for a
-    ///      slot already that high (none exist on mainnet): revocation still
-    ///      succeeds, the slot just cannot be re-issued.
+    ///      New version = base + STEP + r, with r an unpredictable 128-bit
+    ///      offset. Why both parts:
+    ///        - + STEP: before the revoke `_addPermission` accepts only
+    ///          (stored, stored + STEP], so every registration signature that
+    ///          could land before it is dead after it (queued grantor
+    ///          updates, anything a delegate signed).
+    ///        - + r: a registration signed in advance at a FAR version
+    ///          (above stored + STEP, so not landable yet) would otherwise
+    ///          become landable exactly one jump later and silently undo the
+    ///          revoke. With r unknown at signing time, a signature lands
+    ///          after the revoke with probability about 2^64 / 2^128.
+    ///      r mixes block data the signer of a pre-signed registration
+    ///      cannot know in advance; a relayer that picks the block still
+    ///      faces ~2^64 tries. Readers take the new version from the event
+    ///      or `permissions(id)`, never compute it. Saturates at
+    ///      type(uint256).max (the slot then stays revoked for good); at
+    ///      2^128 + 2^64 per grantor revoke that takes ~2^127 revokes.
     ///
     ///      `byGrantor` sets the lock that keeps delegates out until the
-    ///      grantor writes again. A delegate revoke never clears it.
+    ///      grantor writes again, and records the grantor's version.
     function _revoke(bytes32 id, Permission storage p, uint256 base, bool byGrantor)
         internal
         returns (uint256 newGrantVersion)
     {
-        newGrantVersion = base > type(uint256).max - MAX_GRANT_VERSION_STEP
-            ? type(uint256).max
-            : base + MAX_GRANT_VERSION_STEP;
+        uint256 r = uint256(
+            keccak256(abi.encode(id, base, block.number, block.timestamp, block.prevrandao, blockhash(block.number - 1)))
+        ) >> 128;
+        uint256 jump = MAX_GRANT_VERSION_STEP + r;
+        newGrantVersion = base > type(uint256).max - jump ? type(uint256).max : base + jump;
         // Strictly in the past so `isActive` is false from this block on
         // (`isActive` treats `block.timestamp == expiresAt` as still active),
         // and never 0, which would mean perpetual.
@@ -280,7 +312,10 @@ contract DataPortabilityPermissionsV2Implementation is
 
         p.grantVersion = newGrantVersion;
         p.expiresAt = expiresAt;
-        if (byGrantor) _revokedByGrantor[id] = true;
+        if (byGrantor) {
+            _revokedByGrantor[id] = true;
+            _grantorVersion[id] = newGrantVersion;
+        }
 
         // PermissionSet keeps indexers that rebuild state from it correct;
         // PermissionRevoked tells them why the version jumped.

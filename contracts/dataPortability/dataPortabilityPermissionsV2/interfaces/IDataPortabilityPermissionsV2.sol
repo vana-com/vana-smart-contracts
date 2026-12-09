@@ -55,16 +55,21 @@ import "../../dataPortabilityServersV2/interfaces/IDataPortabilityServersV2.sol"
  *         Revocation: the grantor calls `revokePermission(id)` directly, or
  *         signs a `GrantRevocation` that anyone submits through
  *         `revokePermissionWithSignature`. Both set a past `expiresAt` and
- *         raise `grantVersion` by the full `MAX_GRANT_VERSION_STEP`, which
- *         invalidates every registration signature that could still be
- *         submitted for the slot. A grantor revocation also sets
+ *         raise `grantVersion` by `MAX_GRANT_VERSION_STEP` plus an
+ *         unpredictable 128-bit offset, which invalidates every registration
+ *         signature that could still be submitted for the slot, including
+ *         one signed in advance at a far version. Read the new version from
+ *         `PermissionRevoked` or `permissions(id)`. A grantor revocation also sets
  *         `revokedByGrantor(id)`: from then on a delegate (personal server)
  *         signature cannot write the slot, even while that server is still
  *         registered. Only a new grantor-authorized write (direct, or
  *         grantor-signed) re-activates it and lifts the lock. Re-issue with
  *         `grantVersion = stored + 1` (or any value within the step).
- *         A trusted personal server may also sign a `GrantRevocation`; that
- *         revokes the slot but does not set the lock. Upserting with a past
+ *         A grantor-signed revocation is checked against the grantor's own
+ *         last version (`grantorVersion(id)`), so a server writing the slot
+ *         cannot make it stale. A trusted personal server may also sign a
+ *         `GrantRevocation` for an unlocked slot; that revokes it but does
+ *         not set the lock. Upserting with a past
  *         `expiresAt` still works too, but only invalidates signed updates
  *         at or below the version it uses, and sets no lock.
  *
@@ -197,6 +202,11 @@ interface IDataPortabilityPermissionsV2 {
     ///         since. While true, delegate signatures cannot write the slot.
     function revokedByGrantor(bytes32 id) external view returns (bool);
 
+    /// @notice The slot's version right after its last grantor-authorized
+    ///         write (0 if none since the upgrade). A grantor-signed
+    ///         revocation must be signed above it.
+    function grantorVersion(bytes32 id) external view returns (uint256);
+
     /// @notice EIP-712 domain separator. Used both as the signing-domain for
     ///         `addPermissionWithSignature` and as the namespace tag baked into
     ///         every `grantId`. Computed from the standard EIP-712 fields
@@ -273,8 +283,8 @@ interface IDataPortabilityPermissionsV2 {
     ///         dead, and the grantor can re-issue with a version above the
     ///         returned one.
     /// @return newGrantVersion The stored version after revocation:
-    ///         `previous + MAX_GRANT_VERSION_STEP`, saturating at
-    ///         type(uint256).max.
+    ///         `previous + MAX_GRANT_VERSION_STEP + r` (r < 2^128,
+    ///         unpredictable), saturating at type(uint256).max.
     function revokePermission(bytes32 id) external returns (uint256 newGrantVersion);
 
     /// @notice Revoke a permission with a `GrantRevocation` EIP-712 signature;
@@ -284,9 +294,12 @@ interface IDataPortabilityPermissionsV2 {
     ///      `dataPortabilityServers`. A grantor signature sets
     ///      `revokedByGrantor(id)`; a delegate signature does not, and also
     ///      emits `PermissionSignedByDelegate`.
-    ///      `grantVersion` is a nonce in the slot's version counter: it must
-    ///      be in (stored, stored + MAX_GRANT_VERSION_STEP]. The stored version
-    ///      becomes `grantVersion + MAX_GRANT_VERSION_STEP` (saturating).
+    ///      `grantVersion` is a nonce. Grantor signer: above
+    ///      `grantorVersion(id)` and at most stored + MAX_GRANT_VERSION_STEP.
+    ///      Delegate signer: in (stored, stored + MAX_GRANT_VERSION_STEP], and
+    ///      reverts `RevokedByGrantor` on a grantor-locked slot. The stored
+    ///      version becomes max(stored, grantVersion) + MAX_GRANT_VERSION_STEP
+    ///      + r (r < 2^128, unpredictable; saturating).
     ///      Reverts `PermissionNotFound` for a slot never written: a revoke
     ///      must follow the registration it revokes.
     /// @return newGrantVersion The stored version after revocation.

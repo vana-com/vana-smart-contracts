@@ -16,4 +16,12 @@ abstract contract DataPortabilityPermissionsV2StorageV2 is DataPortabilityPermis
     ///      a new grantor-authorized write clears it. Defaults to false for
     ///      every slot written before this upgrade.
     mapping(bytes32 id => bool) internal _revokedByGrantor;
+
+    /// @dev The slot's grantVersion right after its last grantor-authorized
+    ///      write (grantor grant, direct or signed; grantor revoke, direct
+    ///      or signed). A grantor-signed revocation must be above THIS, not
+    ///      above the stored version, so delegate writes cannot make it
+    ///      stale. 0 for slots no grantor-authorized write touched since
+    ///      this upgrade.
+    mapping(bytes32 id => uint256) internal _grantorVersion;
 }
